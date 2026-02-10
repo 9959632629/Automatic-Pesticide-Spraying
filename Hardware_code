@@ -1,0 +1,407 @@
+/*
+  ESP32 + L293D + Ultrasonic + 3 Water Level + Relays + Voltage Sensor
+  Firebase RTDB root: /Auto_Pesti
+
+  BEHAVIOR:
+  - Ultrasonic first priority:
+      obstacle -> Ultra=1, stop motors, force direction="S" temporarily
+      clear    -> Ultra=0, resume previous direction ONLY if stop was caused by ultrasonic
+  - Manual STOP from Firebase (direction="S") must NOT auto-resume.
+  - Relay anti-chatter: change-only + stable reads.
+*/
+
+#include <WiFi.h>
+#include <Firebase_ESP_Client.h>
+#include "addons/TokenHelper.h"
+#include "addons/RTDBHelper.h"
+
+/* ===== Wi-Fi ===== */
+#define WIFI_SSID      "spray"
+#define WIFI_PASSWORD  "123456789"
+
+/* ===== Firebase ===== */
+#define API_KEY        "AIzaSyBi4imuMT5imCT-8IBULdyFqj-ZZtl68Do"
+#define DATABASE_URL   "https://waterdtection-default-rtdb.firebaseio.com/"  // MUST end with /
+#define USER_EMAIL     "spherenexgpt@gmail.com"
+#define USER_PASSWORD  "Spherenex@123"
+
+/* ================= PATHS ================= */
+static const char* P_DIR   = "/Auto_Pesti/direction";
+static const char* P_ULTRA = "/Auto_Pesti/Ultra";
+static const char* P_SPRAY = "/Auto_Pesti/Spray";
+static const char* P_VOLT  = "/Auto_Pesti/Voltage";
+static const char* P_BATT  = "/Auto_Pesti/Battery";
+static const char* P_W1    = "/Auto_Pesti/W1";
+static const char* P_W2    = "/Auto_Pesti/W2";
+static const char* P_W3    = "/Auto_Pesti/W3";
+
+/* ================= L293D PINS ================= */
+#define ENA   13
+#define IN1   27
+#define IN2   26
+#define ENB   14
+#define IN3   25
+#define IN4   33
+
+/* ================= RELAY PINS ================= */
+#define RELAY1 16
+#define RELAY2 17
+#define RELAY3 18
+#define RELAY_ACTIVE_LOW true
+
+/* ================= ULTRASONIC ================= */
+#define TRIG_PIN 4
+#define ECHO_PIN 5
+#define OBSTACLE_CM 25.0f
+
+/* ================= ADC PINS ================= */
+#define VOLT_PIN 34
+#define W1_PIN   32
+#define W2_PIN   35
+#define W3_PIN   39
+
+/* ================= ADC/VOLT SETTINGS ================= */
+#define ADC_MAX              4095.0f
+#define ADC_VREF             3.30f
+#define VOLT_DIVIDER_RATIO   5.00f
+#define KNOWN_BATTERY_V      12.00f
+
+// 3S Li-ion mapping
+#define BAT_MIN_V            0.00f
+#define BAT_MAX_V            12.60f
+
+#define VOLT_SAMPLES         12
+#define VOLT_LPF_ALPHA       0.20f
+
+/* ================= WATER CALIBRATION ================= */
+int W1_ADC_MIN = 0, W1_ADC_MAX = 2000;
+int W2_ADC_MIN = 0, W2_ADC_MAX = 2000;
+int W3_ADC_MIN = 0, W3_ADC_MAX = 2000;
+
+/* ================= TIMING ================= */
+unsigned long tSense = 0;
+unsigned long tCmd   = 0;
+#define SENSE_PERIOD_MS 300
+#define CMD_PERIOD_MS   200
+
+/* ================= RELAY FILTER ================= */
+#define SPRAY_STABLE_READS 2   // must read same value N times to accept
+int lastSprayApplied = -1;     // last actually applied to relays
+int sprayCandidate   = -1;     // latest read
+int spraySameCount   = 0;
+
+/* ================= FIREBASE OBJECTS ================= */
+FirebaseData fbdo;
+FirebaseAuth auth;
+FirebaseConfig config;
+
+/* ================= STATE ================= */
+bool obstacleNow = false;
+
+// manual stop tracking
+bool manualStop = true;
+
+// ultrasonic stop tracking
+bool ultraStopped = false;
+String prevMoveBeforeUltraStop = "S";
+
+// voltage
+float voltCal = 1.0f;
+float voltFiltered = 0.0f;
+
+static inline int relayOnLevel()  { return RELAY_ACTIVE_LOW ? LOW : HIGH; }
+static inline int relayOffLevel() { return RELAY_ACTIVE_LOW ? HIGH : LOW; }
+
+/* ================= RELAY HELPERS ================= */
+void setAllRelaysOff() {
+  digitalWrite(RELAY1, relayOffLevel());
+  digitalWrite(RELAY2, relayOffLevel());
+  digitalWrite(RELAY3, relayOffLevel());
+}
+
+// Apply ONLY when changed (no chatter)
+void applySprayIfChanged(int sprayVal) {
+  if (sprayVal < 0) sprayVal = 0;
+  if (sprayVal > 3) sprayVal = 0;
+
+  if (sprayVal == lastSprayApplied) return;   // key fix
+
+  setAllRelaysOff();
+  if (sprayVal == 1) digitalWrite(RELAY1, relayOnLevel());
+  else if (sprayVal == 2) digitalWrite(RELAY2, relayOnLevel());
+  else if (sprayVal == 3) digitalWrite(RELAY3, relayOnLevel());
+
+  lastSprayApplied = sprayVal;
+
+  Serial.print("[RELAY] Spray="); Serial.println(sprayVal);
+}
+
+/* ================= MOTORS ================= */
+void motorsStop() {
+  digitalWrite(ENA, HIGH); digitalWrite(ENB, HIGH);
+  digitalWrite(IN1, LOW); digitalWrite(IN2, LOW);
+  digitalWrite(IN3, LOW); digitalWrite(IN4, LOW);
+}
+void motorsForward() {
+  digitalWrite(ENA, HIGH); digitalWrite(ENB, HIGH);
+  digitalWrite(IN1, HIGH); digitalWrite(IN2, LOW);
+  digitalWrite(IN3, HIGH); digitalWrite(IN4, LOW);
+}
+void motorsBackward() {
+  digitalWrite(ENA, HIGH); digitalWrite(ENB, HIGH);
+  digitalWrite(IN1, LOW);  digitalWrite(IN2, HIGH);
+  digitalWrite(IN3, LOW);  digitalWrite(IN4, HIGH);
+}
+void motorsLeft() {
+  digitalWrite(ENA, HIGH); digitalWrite(ENB, HIGH);
+  digitalWrite(IN1, LOW);  digitalWrite(IN2, HIGH);
+  digitalWrite(IN3, HIGH); digitalWrite(IN4, LOW);
+}
+void motorsRight() {
+  digitalWrite(ENA, HIGH); digitalWrite(ENB, HIGH);
+  digitalWrite(IN1, HIGH); digitalWrite(IN2, LOW);
+  digitalWrite(IN3, LOW);  digitalWrite(IN4, HIGH);
+}
+void applyDirection(const String &dir) {
+  if (dir == "F") motorsForward();
+  else if (dir == "B") motorsBackward();
+  else if (dir == "L") motorsLeft();
+  else if (dir == "R") motorsRight();
+  else motorsStop();
+}
+
+/* ================= ULTRASONIC ================= */
+float readDistanceCM() {
+  digitalWrite(TRIG_PIN, LOW);
+  delayMicroseconds(2);
+  digitalWrite(TRIG_PIN, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(TRIG_PIN, LOW);
+
+  unsigned long duration = pulseIn(ECHO_PIN, HIGH, 25000UL);
+  if (duration == 0) return 999.0f;
+  return (duration * 0.0343f) / 2.0f;
+}
+
+/* ================= ADC helpers ================= */
+int mapAdcToPercent(int raw, int mn, int mx) {
+  if (mx <= mn) return 0;
+  if (raw <= mn) return 0;
+  if (raw >= mx) return 100;
+  float pct = (raw - mn) * 100.0f / (float)(mx - mn);
+  return (int)(pct + 0.5f);
+}
+
+/* ===== Voltage ===== */
+float readVoltage_NoCal_Avg() {
+  uint32_t sum = 0;
+  for (int i = 0; i < VOLT_SAMPLES; i++) {
+    sum += (uint32_t)analogRead(VOLT_PIN);
+    delayMicroseconds(120);
+  }
+  float raw = (float)sum / (float)VOLT_SAMPLES;
+  float vout = (raw / ADC_MAX) * ADC_VREF;
+  return vout * VOLT_DIVIDER_RATIO;
+}
+float readVoltage_Calibrated() {
+  return readVoltage_NoCal_Avg() * voltCal;
+}
+int voltageToBatteryPct_3S(float v) {
+  if (v <= BAT_MIN_V) return 0;
+  if (v >= BAT_MAX_V) return 100;
+  float pct = (v - BAT_MIN_V) * 100.0f / (BAT_MAX_V - BAT_MIN_V);
+  if (pct < 0) pct = 0;
+  if (pct > 100) pct = 100;
+  return (int)(pct + 0.5f);
+}
+
+/* ===== Create nodes only if missing ===== */
+bool pathExists(const char *path) {
+  if (!Firebase.RTDB.get(&fbdo, path)) return false;
+  return fbdo.dataTypeEnum() != fb_esp_rtdb_data_type_null;
+}
+void firebaseEnsureDefaults() {
+  if (!pathExists(P_DIR))   Firebase.RTDB.setString(&fbdo, P_DIR, "S");
+  if (!pathExists(P_ULTRA)) Firebase.RTDB.setInt(&fbdo, P_ULTRA, 0);
+  if (!pathExists(P_SPRAY)) Firebase.RTDB.setInt(&fbdo, P_SPRAY, 0);
+  if (!pathExists(P_VOLT))  Firebase.RTDB.setFloat(&fbdo, P_VOLT, 0.0f);
+  if (!pathExists(P_BATT))  Firebase.RTDB.setInt(&fbdo, P_BATT, 0);
+  if (!pathExists(P_W1))    Firebase.RTDB.setInt(&fbdo, P_W1, 0);
+  if (!pathExists(P_W2))    Firebase.RTDB.setInt(&fbdo, P_W2, 0);
+  if (!pathExists(P_W3))    Firebase.RTDB.setInt(&fbdo, P_W3, 0);
+}
+
+/* ================= SETUP ================= */
+void setup() {
+  Serial.begin(115200);
+
+  pinMode(ENA, OUTPUT); pinMode(IN1, OUTPUT); pinMode(IN2, OUTPUT);
+  pinMode(ENB, OUTPUT); pinMode(IN3, OUTPUT); pinMode(IN4, OUTPUT);
+
+  pinMode(RELAY1, OUTPUT);
+  pinMode(RELAY2, OUTPUT);
+  pinMode(RELAY3, OUTPUT);
+  setAllRelaysOff();
+  lastSprayApplied = 0;
+
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+
+  analogReadResolution(12);
+  analogSetPinAttenuation(VOLT_PIN, ADC_11db);
+  analogSetPinAttenuation(W1_PIN, ADC_11db);
+  analogSetPinAttenuation(W2_PIN, ADC_11db);
+  analogSetPinAttenuation(W3_PIN, ADC_11db);
+
+  motorsStop();
+
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  Serial.print("WiFi connecting");
+  while (WiFi.status() != WL_CONNECTED) { delay(300); Serial.print("."); }
+  Serial.println("\nWiFi Connected");
+
+  config.api_key = API_KEY;
+  config.database_url = DATABASE_URL;
+  config.token_status_callback = tokenStatusCallback;
+  auth.user.email = USER_EMAIL;
+  auth.user.password = USER_PASSWORD;
+
+  Firebase.begin(&config, &auth);
+  Firebase.reconnectWiFi(true);
+
+  Serial.print("Firebase connecting");
+  unsigned long t0 = millis();
+  while (!Firebase.ready() && millis() - t0 < 15000) { delay(200); Serial.print("."); }
+  Serial.println("\nFirebase Ready");
+
+  firebaseEnsureDefaults();
+
+  // -------- AUTO CALIBRATION --------
+  float v_est = 0;
+  for (int i = 0; i < 12; i++) { v_est += readVoltage_NoCal_Avg(); delay(40); }
+  v_est /= 12.0f;
+  voltCal = (v_est > 1.0f) ? (KNOWN_BATTERY_V / v_est) : 1.0f;
+  voltFiltered = readVoltage_Calibrated();
+
+  // Read initial direction
+  if (Firebase.RTDB.getString(&fbdo, P_DIR)) {
+    String d = fbdo.stringData(); d.trim();
+    d = d.length() ? String((char)toupper(d[0])) : "S";
+    manualStop = (d == "S");
+    if (!manualStop) prevMoveBeforeUltraStop = d;
+  } else {
+    manualStop = true;
+  }
+
+  // Read initial spray (apply once)
+  if (Firebase.RTDB.getInt(&fbdo, P_SPRAY)) {
+    int s = fbdo.intData();
+    applySprayIfChanged(s);
+  } else {
+    applySprayIfChanged(0);
+  }
+
+  Serial.print("[CAL] v_est="); Serial.print(v_est, 3);
+  Serial.print(" known="); Serial.print(KNOWN_BATTERY_V, 2);
+  Serial.print(" voltCal="); Serial.println(voltCal, 4);
+}
+
+/* ================= LOOP ================= */
+void loop() {
+  if (!Firebase.ready()) return;
+
+  unsigned long now = millis();
+
+  // ---------- SENSOR UPDATES ----------
+  if (now - tSense >= SENSE_PERIOD_MS) {
+    tSense = now;
+
+    float cm = readDistanceCM();
+    bool blocked = (cm > 0.0f && cm < OBSTACLE_CM);
+
+    float vinNow = readVoltage_Calibrated();
+    voltFiltered = (VOLT_LPF_ALPHA * vinNow) + ((1.0f - VOLT_LPF_ALPHA) * voltFiltered);
+    int batt = voltageToBatteryPct_3S(voltFiltered);
+
+    int w1 = mapAdcToPercent(analogRead(W1_PIN), W1_ADC_MIN, W1_ADC_MAX);
+    int w2 = mapAdcToPercent(analogRead(W2_PIN), W2_ADC_MIN, W2_ADC_MAX);
+    int w3 = mapAdcToPercent(analogRead(W3_PIN), W3_ADC_MIN, W3_ADC_MAX);
+
+    Firebase.RTDB.setFloat(&fbdo, P_VOLT, voltFiltered);
+    Firebase.RTDB.setInt(&fbdo, P_BATT, batt);
+    Firebase.RTDB.setInt(&fbdo, P_W1, w1);
+    Firebase.RTDB.setInt(&fbdo, P_W2, w2);
+    Firebase.RTDB.setInt(&fbdo, P_W3, w3);
+
+    // ---------- ULTRASONIC PRIORITY ----------
+    if (blocked && !obstacleNow) {
+      obstacleNow = true;
+      ultraStopped = true;
+
+      Firebase.RTDB.setInt(&fbdo, P_ULTRA, 1);
+      motorsStop();
+      Firebase.RTDB.setString(&fbdo, P_DIR, "S");   // indicator
+    }
+
+    if (!blocked && obstacleNow) {
+      obstacleNow = false;
+      Firebase.RTDB.setInt(&fbdo, P_ULTRA, 0);
+
+      if (ultraStopped && !manualStop) {
+        String resumeDir = prevMoveBeforeUltraStop;
+        if (resumeDir != "F" && resumeDir != "B" && resumeDir != "L" && resumeDir != "R") resumeDir = "S";
+        Firebase.RTDB.setString(&fbdo, P_DIR, resumeDir);
+        applyDirection(resumeDir);
+      } else {
+        motorsStop();
+      }
+      ultraStopped = false;
+    }
+
+    Serial.print("CM="); Serial.print(cm, 1);
+    Serial.print(" Ultra="); Serial.print(obstacleNow ? 1 : 0);
+    Serial.print(" manualStop="); Serial.print(manualStop ? 1 : 0);
+    Serial.print(" V="); Serial.print(voltFiltered, 2);
+    Serial.print(" Batt="); Serial.print(batt); Serial.print("%");
+    Serial.print(" SprayApplied="); Serial.print(lastSprayApplied);
+    Serial.print(" W1="); Serial.print(w1);
+    Serial.print(" W2="); Serial.print(w2);
+    Serial.print(" W3="); Serial.println(w3);
+  }
+
+  // ---------- COMMAND UPDATES ----------
+  if (now - tCmd >= CMD_PERIOD_MS) {
+    tCmd = now;
+
+    // ---- Spray control with stability filter ----
+    if (Firebase.RTDB.getInt(&fbdo, P_SPRAY)) {
+      int s = fbdo.intData();
+      if (s == sprayCandidate) spraySameCount++;
+      else { sprayCandidate = s; spraySameCount = 1; }
+
+      if (spraySameCount >= SPRAY_STABLE_READS) {
+        applySprayIfChanged(sprayCandidate);
+      }
+    }
+
+    // ---- Direction control ----
+    if (Firebase.RTDB.getString(&fbdo, P_DIR)) {
+      String dir = fbdo.stringData();
+      dir.trim();
+      dir = dir.length() ? String((char)toupper(dir[0])) : "S";
+
+      manualStop = (dir == "S");
+
+      if (dir == "F" || dir == "B" || dir == "L" || dir == "R") {
+        prevMoveBeforeUltraStop = dir;
+      }
+
+      if (!obstacleNow) {
+        if (manualStop) motorsStop();
+        else applyDirection(dir);
+      }
+    }
+  }
+
+  delay(1);
+}
